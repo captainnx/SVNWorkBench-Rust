@@ -1769,6 +1769,10 @@ impl WorkbenchApp {
                 self.on_probe_success(origin, path, info);
             }
             (Some(PendingKind::Status { quiet }), TaskResult::Status(items)) => {
+                let items: Vec<_> = items
+                    .into_iter()
+                    .filter(|item| item.status != svnwb_core::status::ItemStatus::Ignored)
+                    .collect();
                 let count = items.len();
                 self.changes.reset(items);
                 self.context_row = None;

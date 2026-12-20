@@ -272,13 +272,11 @@ fn status_reports_modified_ignored_and_unversioned_in_order() {
         panic!("expected status");
     };
     let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
-    assert_eq!(paths, vec!["a.txt", "libfoo.so", "notes.txt"]);
+    assert_eq!(paths, vec!["a.txt", "notes.txt"]);
     assert_eq!(items[0].status, ItemStatus::Modified);
     assert_eq!(items[0].revision, "1");
-    assert_eq!(items[1].status, ItemStatus::Ignored);
+    assert_eq!(items[1].status, ItemStatus::Unversioned);
     assert_eq!(items[1].revision, "");
-    assert_eq!(items[2].status, ItemStatus::Unversioned);
-    assert_eq!(items[2].revision, "");
 }
 
 #[test]
@@ -546,7 +544,8 @@ fn hub_validates_invalid_inputs_without_starting_task() {
             .iter()
             .any(|e| matches!(e, Event::Log { text, .. } if text.contains("--non-interactive")))
     );
-    assert!(log.contains("svn --non-interactive status --xml --no-ignore"));
+    assert!(log.contains("svn --non-interactive status --xml"));
+    assert!(!log.contains("--no-ignore"));
     assert!(!log.contains("# 目标:"));
 }
 

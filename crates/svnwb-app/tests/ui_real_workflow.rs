@@ -163,44 +163,39 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
         Some("请先勾选要提交的条目（默认一条都不勾选）")
     );
 
-    // 本地改动：修改 + 未版本控制 + 忽略（*.so）
+    // 本地改动：修改 + 未版本控制 + 忽略（*.so）；忽略条目不应出现在本地改动中
     fs::write(wc.join("a.txt"), "line1\nline2\n").unwrap();
     fs::write(wc.join("notes.txt"), "notes\n").unwrap();
     fs::write(wc.join("libfoo.so"), [0u8, 1, 2, 3]).unwrap();
     harness.click(Role::Button, "刷新");
     pump_until(&mut harness, "manual refresh", |app| {
-        app.change_list().len() == 3 && app.svn_url() == url
+        app.change_list().len() == 2 && app.svn_url() == url
     });
     let names = row_names(&harness);
-    assert_eq!(names.len(), 3);
+    assert_eq!(names.len(), 2);
     assert!(
         names[0].contains("M 修改") && names[0].ends_with("a.txt"),
         "{names:?}"
     );
     assert!(
-        names[1].contains("I 忽略") && names[1].ends_with("libfoo.so"),
-        "{names:?}"
-    );
-    assert!(
-        names[2].contains("? 未版本控制") && names[2].ends_with("notes.txt"),
+        names[1].contains("? 未版本控制") && names[1].ends_with("notes.txt"),
         "{names:?}"
     );
     assert_eq!(harness.app.change_list().checked_count(), 0);
 
     // 添加未版本控制文件 notes.txt
-    let notes_row = names[2].clone();
+    let notes_row = names[1].clone();
     click_row_checkbox(&mut harness, &notes_row);
     harness.click(Role::Button, "添加");
     pump_until(&mut harness, "add", |app| {
         app.toast_text() == Some("已加入版本控制（1 项）")
-            && app.status_text().contains("3 项本地改动")
+            && app.status_text().contains("2 项本地改动")
     });
     let names = row_names(&harness);
     assert!(
         names[1].contains("A 新增") && names[1].ends_with("notes.txt"),
         "{names:?}"
     );
-    assert!(names[2].contains("I 忽略") && names[2].ends_with("libfoo.so"));
     assert_eq!(harness.app.change_list().checked_count(), 0);
 
     // 勾选 a.txt 与 notes.txt，填写提交说明 → 确认框 → 提交
@@ -223,15 +218,13 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
     assert!(harness.find(Role::Button, "确认提交").is_some());
     harness.click(Role::Button, "确认提交");
     pump_until(&mut harness, "commit", |app| {
-        app.change_list().len() == 1 && app.commit_message().is_empty()
+        app.change_list().is_empty() && app.commit_message().is_empty()
     });
     assert_eq!(
         harness.app.toast_text(),
         Some("提交完成，新版本 r2"),
         "提交结果应常驻，不被自动状态刷新覆盖"
     );
-    let names = row_names(&harness);
-    assert!(names[0].contains("I 忽略") && names[0].ends_with("libfoo.so"));
     assert!(
         harness.app.log_text().contains("提交完成，新版本 r2"),
         "{}",
@@ -242,7 +235,7 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
     fs::write(wc.join("a.txt"), "line1\nline2\nchanged\n").unwrap();
     harness.click(Role::Button, "刷新");
     pump_until(&mut harness, "refresh after edit", |app| {
-        app.change_list().len() == 2
+        app.change_list().len() == 1
     });
     let names = row_names(&harness);
     let a_row = names[0].clone();
@@ -258,16 +251,21 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
     );
     harness.click(Role::Button, "确认恢复");
     pump_until(&mut harness, "revert", |app| {
-        app.toast_text() == Some("已恢复所选条目") && app.change_list().len() == 1
+        app.toast_text() == Some("已恢复所选条目") && app.change_list().is_empty()
     });
     assert_eq!(
         fs::read_to_string(wc.join("a.txt")).unwrap(),
         "line1\nline2\n"
     );
 
-    // 删除忽略文件 libfoo.so（确认框，danger 按钮）→ 从磁盘删除
-    let ignored_row = row_names(&harness)[0].clone();
-    click_row_checkbox(&mut harness, &ignored_row);
+    // 删除未版本控制文件 temp_del.txt（确认框，danger 按钮）→ 从磁盘删除
+    fs::write(wc.join("temp_del.txt"), "temp\n").unwrap();
+    harness.click(Role::Button, "刷新");
+    pump_until(&mut harness, "refresh temp file", |app| {
+        app.change_list().len() == 1
+    });
+    let del_row = row_names(&harness)[0].clone();
+    click_row_checkbox(&mut harness, &del_row);
     harness.click(Role::Button, "删除");
     harness.frame();
     assert!(harness.find(Role::Dialog, "删除所选").is_some());
@@ -275,7 +273,7 @@ fn real_workflow_startup_refresh_add_commit_revert_delete_update() {
     pump_until(&mut harness, "delete", |app| {
         app.toast_text() == Some("已删除所选条目") && app.change_list().is_empty()
     });
-    assert!(!wc.join("libfoo.so").exists());
+    assert!(!wc.join("temp_del.txt").exists());
     assert!(harness.app.status_text().contains("工作副本干净"));
 
     // 更新整个工作副本

@@ -101,7 +101,7 @@ impl ConflictChoice {
 pub enum SvnOp {
     /// `svn info --xml <target>`；target 可以是工作副本路径或 URL。
     Info { target: String },
-    /// `svn status --xml --no-ignore`（本地改动，不带 `-u`）。
+    /// `svn status --xml`（本地改动，不带 `-u`，不显示忽略的文件和目录）。
     Status { wc: PathBuf },
     /// `svn update`（更新整个工作副本）。
     Update { wc: PathBuf },
@@ -492,7 +492,7 @@ impl SvnOp {
     pub fn base_args(&self) -> Vec<String> {
         match self {
             Self::Info { target } => s(&["info", "--xml", target]),
-            Self::Status { .. } => s(&["status", "--xml", "--no-ignore"]),
+            Self::Status { .. } => s(&["status", "--xml"]),
             Self::Update { .. } => s(&["update"]),
             Self::Add { paths, .. } => {
                 let mut args = s(&["add", "--force", "--parents"]);
@@ -637,7 +637,7 @@ mod tests {
     fn status_and_add_delete_arguments() {
         let wc = temp_wc();
         let status = SvnOp::Status { wc: wc.clone() };
-        assert_eq!(status.base_args(), vec!["status", "--xml", "--no-ignore"]);
+        assert_eq!(status.base_args(), vec!["status", "--xml"]);
         assert_eq!(status.cwd(), Some(wc.as_path()));
         assert_eq!(status.mode_key(), "status");
         assert_eq!(status.mode_label(), "读取状态");
