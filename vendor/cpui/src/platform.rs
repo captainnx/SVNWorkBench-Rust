@@ -420,6 +420,16 @@ pub(crate) fn set_app_id(id: &str) {
     windows::set_app_id(id);
 }
 
+/// Sets the application Dock icon on macOS when running outside a bundle with `CFBundleIconFile`.
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub(crate) fn set_app_icon(icon: &crate::ui::Bitmap) {
+    #[cfg(target_os = "macos")]
+    {
+        let (width, height) = icon.size();
+        apple::dock::set_icon(width, height, icon.rgba());
+    }
+}
+
 /// Shows `text` as the application badge, on its icon or on the taskbar buttons of `targets`,
 /// drawn in `ink` on `fill` where CPUI draws it (Windows); `None` removes it.
 #[cfg_attr(not(windows), allow(unused_variables))]

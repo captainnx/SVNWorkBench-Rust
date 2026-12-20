@@ -1,6 +1,7 @@
 //! 仓库浏览后台服务：独立于主任务 Hub 的 `svn list` / `svn cat` / 集合根 HTTP 索引读取。
 
 use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -10,6 +11,7 @@ use svnwb_core::paths::subversion_auth_dir;
 use svnwb_core::urlutil::{join_url, looks_like_collection_error};
 use svnwb_core::xml::{ListEntry, file_suffix, parse_list_xml};
 use svnwb_svn::collection::fetch_collection_index;
+use svnwb_svn::{resolve_svn_bin, svn_command};
 
 /// 仓库浏览右侧列表可排序的列。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,17 +139,26 @@ impl Default for BrowserService {
 
 impl BrowserService {
     pub fn new() -> Self {
+        Self::with_options(resolve_svn_bin(), subversion_auth_dir())
+    }
+
+    pub fn with_svn_bin(svn_bin: impl Into<String>) -> Self {
+        Self::with_options(svn_bin, subversion_auth_dir())
+    }
+
+    pub fn with_options(svn_bin: impl Into<String>, auth_dir: PathBuf) -> Self {
+        let svn_bin = svn_bin.into();
         let (req_tx, req_rx) = mpsc::channel::<BrowserRequest>();
         let (rep_tx, rep_rx) = mpsc::channel::<BrowserReply>();
         thread::spawn(move || {
             while let Ok(request) = req_rx.recv() {
                 let reply = match request {
                     BrowserRequest::List { url, trust_cert } => {
-                        let result = list_url(&url, trust_cert);
+                        let result = list_url(&svn_bin, &auth_dir, &url, trust_cert);
                         BrowserReply::Listed { url, result }
                     }
                     BrowserRequest::Cat { url, trust_cert } => {
-                        let result = cat_url(&url, trust_cert);
+                        let result = cat_url(&svn_bin, &auth_dir, &url, trust_cert);
                         BrowserReply::Cat { url, result }
                     }
                 };
@@ -204,11 +215,11 @@ impl BrowserService {
     }
 }
 
-fn trust_flags(trust_cert: bool) -> Vec<String> {
+fn trust_flags(svn_bin: &str, trust_cert: bool) -> Vec<String> {
     if !trust_cert {
         return Vec::new();
     }
-    let new_flag = Command::new("svn")
+    let new_flag = svn_command(svn_bin)
         .args(["help", "checkout"])
         .stdin(Stdio::null())
         .output()
@@ -225,13 +236,13 @@ fn trust_flags(trust_cert: bool) -> Vec<String> {
     }
 }
 
-fn svn_base(url: &str, trust_cert: bool) -> Command {
-    let mut cmd = Command::new("svn");
+fn svn_base(svn_bin: &str, auth_dir: &Path, url: &str, trust_cert: bool) -> Command {
+    let mut cmd = svn_command(svn_bin);
     cmd.arg("--non-interactive");
-    for flag in trust_flags(trust_cert) {
+    for flag in trust_flags(svn_bin, trust_cert) {
         cmd.arg(flag);
     }
-    if let Some(cred) = cached_credentials(url, &subversion_auth_dir()) {
+    if let Some(cred) = cached_credentials(url, auth_dir) {
         cmd.args(["--username", &cred.username]);
         if !cred.password.is_empty() {
             cmd.args(["--password", &cred.password]);
@@ -258,8 +269,13 @@ fn stderr_tail(bytes: &[u8]) -> String {
     }
 }
 
-fn list_url(url: &str, trust_cert: bool) -> Result<Listing, String> {
-    let output = svn_base(url, trust_cert)
+fn list_url(
+    svn_bin: &str,
+    auth_dir: &Path,
+    url: &str,
+    trust_cert: bool,
+) -> Result<Listing, String> {
+    let output = svn_base(svn_bin, auth_dir, url, trust_cert)
         .args(["list", "--xml", url])
         .output()
         .map_err(|err| format!("无法运行 svn list: {err}"))?;
@@ -278,7 +294,7 @@ fn list_url(url: &str, trust_cert: bool) -> Result<Listing, String> {
     let combined = format!("{stderr}\n{stdout}");
     if looks_like_collection_error(&combined) {
         // 仓库集合根：回退到 mod_dav_svn 网页索引。
-        let entries = fetch_collection_index(url, trust_cert, &subversion_auth_dir())
+        let entries = fetch_collection_index(url, trust_cert, auth_dir)
             .map_err(|err| format!("{err}"))?;
         return Ok(Listing {
             items: entries
@@ -302,8 +318,8 @@ fn list_url(url: &str, trust_cert: bool) -> Result<Listing, String> {
     ))
 }
 
-fn cat_url(url: &str, trust_cert: bool) -> Result<Vec<u8>, String> {
-    let output = svn_base(url, trust_cert)
+fn cat_url(svn_bin: &str, auth_dir: &Path, url: &str, trust_cert: bool) -> Result<Vec<u8>, String> {
+    let output = svn_base(svn_bin, auth_dir, url, trust_cert)
         .args(["cat", "--non-interactive", url])
         .output()
         .map_err(|err| format!("无法运行 svn cat: {err}"))?;

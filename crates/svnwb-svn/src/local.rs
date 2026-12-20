@@ -3,10 +3,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use svnwb_core::download::{LocalKind, classify_local_kind};
 use svnwb_core::xml::{parse_info_url, parse_status_have};
+
+use crate::binary::svn_command;
 
 /// 安全拼接相对路径：拒绝绝对路径、`..` 与根前缀；规范化前后斜杠。
 pub fn safe_join(dst: &Path, rel: &str) -> Option<PathBuf> {
@@ -62,7 +64,7 @@ pub fn read_local_kind(url: &str, dst: &Path, svn_bin: &str) -> LocalKind {
     if !meta.is_dir() {
         return LocalKind::File;
     }
-    let local_url = Command::new(svn_bin)
+    let local_url = svn_command(svn_bin)
         .args(["info", "--xml", "--non-interactive"])
         .arg(dst)
         .stdin(Stdio::null())
@@ -89,7 +91,7 @@ pub fn read_local_kind(url: &str, dst: &Path, svn_bin: &str) -> LocalKind {
 
 /// 读取同源工作副本已下载条目集合（`svn status -v --xml`）；失败返回 None。
 pub fn read_status_have(dst: &Path, svn_bin: &str) -> Option<BTreeSet<String>> {
-    let out = Command::new(svn_bin)
+    let out = svn_command(svn_bin)
         .args(["status", "-v", "--xml", "--non-interactive"])
         .current_dir(dst)
         .stdin(Stdio::null())

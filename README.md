@@ -101,6 +101,7 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 | `SVNWB_CONFIG_DIR` | 覆盖配置目录（默认 `$XDG_CONFIG_HOME/SVNWorkBench` 或 `~/.config/SVNWorkBench`） |
 | `SVNWB_LEGACY_SETTINGS` | 覆盖旧配置迁移源（默认可执行文件旁 `configs/_settings.json`） |
 | `SVNWB_SUBVERSION_DIR` | 覆盖 `.subversion` 根目录（凭据缓存解析用） |
+| `SVNWB_SVN_BIN` | 覆盖 `svn` 可执行文件路径（默认优先应用内置 `svn`，再回退系统 `PATH`） |
 | `SVNWB_THEME` | 启动时临时指定主题名（调试/演示） |
 | `SVNWB_TRACE_STARTUP` | 输出首帧/首次 update 耗时打点 |
 
@@ -109,6 +110,7 @@ cargo build -p svnwb && ./target/debug/svnworkbench
 ```bash
 ./scripts/build-deb.sh        # → dist/svnworkbench_<version>-1_<arch>.deb
 ./scripts/build-appimage.sh   # → dist/SVNWorkBench-<version>-<arch>.AppImage
+./scripts/build-macos.sh      # → dist/SVNWorkBench.app & dist/SVNWorkBench-macos-<arch>.zip
 ```
 
 - `.deb` 依赖系统 `svn`/`subversion`、`curl`、glibc ≥ 2.23 与 X11/Wayland/fontconfig 运行库（`libgcc-s1 | libgcc1`、`libfontconfig1`、`libx11-6`、`libx11-xcb1`、`libxcursor1`、`libxi6`、`libxkbcommon0`、`libxkbcommon-x11-0`、`libxrandr2`、`libwayland-client0`）；推荐 `meld` 与 `zenity | kdialog`。安装后提供 `svnworkbench` 命令、应用菜单项（`svnworkbench.desktop`）、hicolor 图标与 `/usr/share/svnworkbench/right-menu/` 右键菜单安装/卸载脚本。

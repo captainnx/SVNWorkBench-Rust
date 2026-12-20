@@ -347,6 +347,9 @@ impl<A: App> Runner<A> {
         self.views[index].visible &= parent_visible;
         self.views[index].parent = parent.map(|(key, window)| (key, Arc::downgrade(&window)));
         if main {
+            if let Some(icon) = &self.views[index].options.icon {
+                platform::set_app_icon(icon);
+            }
             self.shared.mark("window created");
         }
         let view = &mut self.views[index];

@@ -28,59 +28,20 @@ jobs:
       - name: Install the repository's Rust toolchain
         run: rustup toolchain install
 
+      - name: Install Subversion for bundling
+        run: brew install subversion
+
+      - name: Run SVN client unit tests
+        run: cargo test --locked --package svnwb-svn --lib
+
       - name: Build SVNWorkBench
         run: cargo build --release --locked --package svnwb --bin svnworkbench
 
       - name: Package the macOS app
         env:
           MAC_ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          app="dist/SVNWorkBench.app"
-          binary="$app/Contents/MacOS/svnworkbench"
-          product_version="$(target/release/svnworkbench --version)"
-          version="${product_version#svnworkbench }"
-
-          mkdir -p "$app/Contents/MacOS"
-          install -m 755 target/release/svnworkbench "$binary"
-
-          cat > "$app/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleIdentifier</key>
-            <string>io.github.justforh.svnworkbench</string>
-            <key>CFBundleName</key>
-            <string>SVNWorkBench</string>
-            <key>CFBundleExecutable</key>
-            <string>svnworkbench</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleVersion</key>
-            <string>$version</string>
-            <key>CFBundleShortVersionString</key>
-            <string>$version</string>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-            <key>LSEnvironment</key>
-            <dict>
-              <key>PATH</key>
-              <string>/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-            </dict>
-          </dict>
-          </plist>
-          EOF
-
-          plutil -lint "$app/Contents/Info.plist"
-          lipo "$binary" -verify_arch "$MAC_ARCH"
-          codesign --force --sign - --timestamp=none "$app"
-          codesign --verify --strict "$app"
-          "$binary" --version
-
-          archive="dist/SVNWorkBench-macos-$MAC_ARCH.zip"
-          ditto -c -k --keepParent "$app" "$archive"
-          unzip -tq "$archive"
+          SVNWB_SKIP_BUILD: "1"
+        run: ./scripts/build-macos.sh
 
       - uses: actions/upload-artifact@v7
         with:

@@ -1,11 +1,15 @@
 //! 单任务调度 Hub：同一时刻只运行一个主任务，事件经 mpsc 推送给界面。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use svnwb_core::paths::subversion_auth_dir;
+
+use crate::binary::resolve_svn_bin;
 use crate::command::SvnOp;
 use crate::runner::Runner;
 use crate::types::{Event, Reply, StartError};
@@ -15,7 +19,7 @@ use crate::types::{Event, Reply, StartError};
 pub struct HubOptions {
     /// 是否默认信任服务器证书（来自配置 `trust_server_cert`）。
     pub trust_server_cert: bool,
-    /// svn 可执行文件（默认 `svn`；测试可注入假脚本）。
+    /// svn 可执行文件（默认优先使用内置客户端，回退系统 `svn`；测试可注入假脚本）。
     pub svn_bin: String,
 }
 
@@ -23,7 +27,7 @@ impl Default for HubOptions {
     fn default() -> Self {
         Self {
             trust_server_cert: false,
-            svn_bin: "svn".to_owned(),
+            svn_bin: resolve_svn_bin(),
         }
     }
 }
@@ -38,6 +42,7 @@ pub struct Hub {
     handle: Option<JoinHandle<()>>,
     next_run_id: u64,
     options: HubOptions,
+    auth_dir: PathBuf,
 }
 
 impl std::fmt::Debug for Hub {
@@ -62,7 +67,24 @@ impl Hub {
             handle: None,
             next_run_id: 0,
             options,
+            auth_dir: subversion_auth_dir(),
         }
+    }
+
+    /// 覆盖凭据缓存目录（默认 `~/.subversion/auth/svn.simple`，供测试隔离）。
+    pub fn with_auth_dir(mut self, auth_dir: PathBuf) -> Self {
+        self.auth_dir = auth_dir;
+        self
+    }
+
+    /// 修改凭据缓存目录。
+    pub fn set_auth_dir(&mut self, auth_dir: PathBuf) {
+        self.auth_dir = auth_dir;
+    }
+
+    /// 当前凭据缓存目录。
+    pub fn auth_dir(&self) -> &std::path::Path {
+        &self.auth_dir
     }
 
     /// 当前配置。
@@ -105,10 +127,19 @@ impl Hub {
         let tx = self.tx.clone();
         let svn_bin = self.options.svn_bin.clone();
         let trust = self.options.trust_server_cert;
+        let auth_dir = self.auth_dir.clone();
 
         busy.store(true, Ordering::SeqCst);
         let worker = thread::spawn(move || {
-            let runner = Runner::new(run_id, svn_bin, cancel, tx.clone(), reply_rx, trust);
+            let runner = Runner::new(
+                run_id,
+                svn_bin,
+                auth_dir,
+                cancel,
+                tx.clone(),
+                reply_rx,
+                trust,
+            );
             let result = runner.run(&op);
             // 先清 busy 再发 Done：界面收到 Done 后可立刻启动下一个任务。
             busy.store(false, Ordering::SeqCst);
