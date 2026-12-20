@@ -71,6 +71,42 @@ fn shell_exposes_sidebar_icons_and_theme_tokens() {
     assert!(h.find(Role::TextInput, "提交说明").is_some());
     assert!(h.find(Role::Button, "日志文件").is_none());
     assert!(h.find(Role::Button, "快速勾选").is_some());
+    assert!(h.find(Role::Button, "添加工作副本").is_some());
+}
+
+#[test]
+fn sidebar_and_topbar_switch_and_remove_multiple_working_copies() {
+    let app = preview_app(Some("/tmp/team-a/trunk".into())).with_saved_wc_paths(vec![
+        "/tmp/team-a/trunk".into(),
+        "/tmp/team-b/trunk".into(),
+        "/tmp/docs-repo".into(),
+    ]);
+    let mut h = harness(app);
+    h.frame();
+
+    // 同名目录自动附带父目录名区分，便于识别多个 trunk 工作副本
+    assert!(h.find(Role::Button, "trunk · team-a").is_some());
+    assert!(h.find(Role::Button, "trunk · team-b").is_some());
+    assert!(h.find(Role::Button, "docs-repo").is_some());
+
+    // 点击侧栏条目切换到另一个工作副本
+    h.click(Role::Button, "docs-repo");
+    h.frame();
+    assert_eq!(h.app.wc_path(), "/tmp/docs-repo");
+
+    // 顶栏切换器显示当前工作副本与总数，可下拉切换回第一个工作副本
+    h.click(Role::Button, "docs-repo (3)");
+    settle_ms(&mut h, 160);
+    assert!(h.find(Role::MenuItem, "添加工作副本…").is_some());
+    h.click(Role::MenuItem, "trunk · team-b  ·  /tmp/team-b/trunk");
+    h.frame();
+    assert_eq!(h.app.wc_path(), "/tmp/team-b/trunk");
+
+    // 移除当前激活的工作副本后自动切到剩余列表中的第一项
+    h.click(Role::Button, "移除工作副本 trunk · team-b");
+    h.frame();
+    assert_eq!(h.app.saved_wc_paths().len(), 2);
+    assert_eq!(h.app.wc_path(), "/tmp/team-a/trunk");
 }
 
 #[test]

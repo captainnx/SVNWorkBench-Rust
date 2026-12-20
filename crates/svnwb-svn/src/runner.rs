@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use svnwb_core::auth::{
+    cached_credentials, cached_credentials_for_realm, canonical_realm, extract_realm_from_output,
+    extract_url_from_output, find_existing_realm_for_url, save_credential,
+};
 use svnwb_core::download::{
     Depth, LocalKind, TreeDecision, exclude_paths, restore_roots, tree_decision,
 };
@@ -172,10 +176,17 @@ fn spawn_line_reader<R: Read + Send + 'static>(
 pub(crate) struct Runner {
     run_id: u64,
     svn_bin: String,
+    auth_dir: PathBuf,
     cancel: Arc<AtomicBool>,
     events: Sender<Event>,
     replies: Receiver<Reply>,
     creds: Option<Credentials>,
+    creds_from_cache: bool,
+    tried_cached_auth: bool,
+    creds_saved: bool,
+    op_url_hint: Option<String>,
+    last_auth_realm: Option<String>,
+    last_auth_url: Option<String>,
     trust_cert: bool,
     trust_flags_cache: Option<Vec<String>>,
     ask_count: u32,
@@ -186,6 +197,7 @@ impl Runner {
     pub(crate) fn new(
         run_id: u64,
         svn_bin: String,
+        auth_dir: PathBuf,
         cancel: Arc<AtomicBool>,
         events: Sender<Event>,
         replies: Receiver<Reply>,
@@ -194,10 +206,17 @@ impl Runner {
         Self {
             run_id,
             svn_bin,
+            auth_dir,
             cancel,
             events,
             replies,
             creds: None,
+            creds_from_cache: false,
+            tried_cached_auth: false,
+            creds_saved: false,
+            op_url_hint: None,
+            last_auth_realm: None,
+            last_auth_url: None,
             trust_cert,
             trust_flags_cache: None,
             ask_count: 0,
@@ -219,6 +238,7 @@ impl Runner {
 
     /// 执行一个操作；错误只记录日志，由调用方统一发送 Done。
     pub(crate) fn run(mut self, op: &SvnOp) -> Result<TaskResult, TaskError> {
+        self.op_url_hint = Self::infer_op_url(op);
         let result = self.execute(op);
         if let Err(err) = &result
             && !err.is_cancelled()
@@ -226,6 +246,116 @@ impl Runner {
             self.log(LogKind::Err, format!("错误: {}", err.message));
         }
         result
+    }
+
+    fn local_wc_url(&self, dir: &Path) -> Option<String> {
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            return None;
+        }
+        let out = svn_command(&self.svn_bin)
+            .args(["info", "--xml", "--non-interactive"])
+            .arg(dir)
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let url = parse_info_url(&String::from_utf8_lossy(&out.stdout));
+        (!url.is_empty()).then_some(url)
+    }
+
+    fn infer_op_url(op: &SvnOp) -> Option<String> {
+        match op {
+            SvnOp::Info { target } => {
+                if target.starts_with("http://")
+                    || target.starts_with("https://")
+                    || target.starts_with("svn://")
+                {
+                    Some(target.clone())
+                } else {
+                    None
+                }
+            }
+            SvnOp::List { url }
+            | SvnOp::Export { url, .. }
+            | SvnOp::MeldPair { url, .. }
+            | SvnOp::Download { url, .. }
+            | SvnOp::Switch { url, .. }
+            | SvnOp::ReverseMerge { url, .. } => Some(url.clone()),
+            SvnOp::Relocate { to, .. } | SvnOp::BranchTag { to, .. } => Some(to.clone()),
+            SvnOp::Log {
+                source: LogSource::Url(url),
+                ..
+            } => Some(url.clone()),
+            SvnOp::LogDiff {
+                target: LogDiffTarget::File(url),
+                ..
+            }
+            | SvnOp::LogDiff {
+                target: LogDiffTarget::Whole { url: Some(url), .. },
+                ..
+            } => Some(url.clone()),
+            _ => None,
+        }
+    }
+
+    fn lookup_cached_auth(&self, cwd: Option<&Path>) -> Option<Credentials> {
+        if let Some(realm) = self.last_auth_realm.as_deref()
+            && let Some(hit) = cached_credentials_for_realm(realm, &self.auth_dir)
+        {
+            return Some(Credentials {
+                username: hit.username,
+                password: hit.password,
+                remember: false,
+            });
+        }
+        let url = self
+            .last_auth_url
+            .clone()
+            .or_else(|| self.op_url_hint.clone())
+            .or_else(|| cwd.and_then(|dir| self.local_wc_url(dir)));
+        let url = url?;
+        let hit = cached_credentials(&url, &self.auth_dir)?;
+        Some(Credentials {
+            username: hit.username,
+            password: hit.password,
+            remember: false,
+        })
+    }
+
+    fn persist_remembered_credentials(&mut self, cwd: Option<&Path>, output: &ExecOutput) {
+        let Some(creds) = self.creds.clone() else {
+            return;
+        };
+        if !creds.remember || self.creds_from_cache || self.creds_saved {
+            return;
+        }
+        let url = self
+            .last_auth_url
+            .clone()
+            .or_else(|| self.op_url_hint.clone())
+            .or_else(|| cwd.and_then(|dir| self.local_wc_url(dir)))
+            .or_else(|| {
+                let parsed = parse_info_url(&Self::join_lines(&output.lines));
+                (!parsed.is_empty()).then_some(parsed)
+            });
+        let realm = self.last_auth_realm.clone().or_else(|| {
+            let url = url.as_deref()?;
+            find_existing_realm_for_url(url, &self.auth_dir).or_else(|| canonical_realm(url))
+        });
+        let Some(realm) = realm else {
+            return;
+        };
+        match save_credential(&self.auth_dir, &realm, &creds.username, &creds.password) {
+            Ok(_) => {
+                self.creds_saved = true;
+                self.log(LogKind::Info, "已保存 SVN 登录凭据到本地缓存");
+            }
+            Err(err) => {
+                self.log(LogKind::Warn, format!("保存 SVN 登录凭据失败: {err}"));
+            }
+        }
     }
 
     fn wait_reply(&mut self) -> Result<Reply, TaskError> {
@@ -325,7 +455,7 @@ impl Runner {
         sink: Sink<'_>,
     ) -> Result<ExecOutput, TaskError> {
         let mut last_code: Option<i32> = None;
-        for attempt in 0..5 {
+        for attempt in 0..6 {
             if self.is_cancelled() {
                 return Err(TaskError::cancelled());
             }
@@ -338,6 +468,7 @@ impl Runner {
             self.log(LogKind::Cmd, label);
             let output = self.exec(&real, cwd, sink)?;
             if output.code == 0 {
+                self.persist_remembered_credentials(cwd, &output);
                 return Ok(output);
             }
             last_code = Some(output.code);
@@ -352,6 +483,23 @@ impl Runner {
                 continue;
             }
             if contains_any(&text, &AUTH_HINTS) {
+                if let Some(realm) = extract_realm_from_output(&text) {
+                    self.last_auth_realm = Some(realm);
+                }
+                if let Some(url) = extract_url_from_output(&text) {
+                    self.last_auth_url = Some(url);
+                }
+                if !self.tried_cached_auth && self.creds.is_none() {
+                    self.tried_cached_auth = true;
+                    if let Some(cached) = self.lookup_cached_auth(cwd) {
+                        self.creds_from_cache = true;
+                        self.creds = Some(cached);
+                        self.log(LogKind::Info, "已使用本地缓存的 SVN 凭据重试");
+                        continue;
+                    }
+                }
+                self.creds_from_cache = false;
+                self.creds_saved = false;
                 self.ask_auth(&text)?;
                 continue;
             }

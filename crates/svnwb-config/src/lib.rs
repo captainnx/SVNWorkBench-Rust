@@ -22,6 +22,9 @@ pub const SETTINGS_FILE: &str = "_settings.json";
 /// 最近使用的工作副本路径最多保留条数。
 pub const RECENT_WC_LIMIT: usize = 10;
 
+/// 已保存的多工作副本列表最多保留条数。
+pub const SAVED_WC_LIMIT: usize = 30;
+
 /// 规范化最近工作副本路径：去空、去尾部斜杠、去重并限制条数。
 pub fn normalize_recent_wc_paths(values: &[String], limit: usize) -> Vec<String> {
     let mut out = Vec::new();
@@ -58,6 +61,32 @@ pub fn push_recent_wc_path(values: &[String], path: &str, limit: usize) -> Vec<S
     normalize_recent_wc_paths(&next, limit)
 }
 
+/// 向已保存工作副本列表追加一项（保持原有顺序，去重并限制条数）。
+pub fn add_saved_wc_path(values: &[String], path: &str, limit: usize) -> Vec<String> {
+    let mut current = normalize_recent_wc_paths(values, limit);
+    let mut normalized = path.trim().to_owned();
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    if normalized.is_empty() || current.iter().any(|item| item == &normalized) {
+        return current;
+    }
+    current.push(normalized);
+    normalize_recent_wc_paths(&current, limit)
+}
+
+/// 从已保存工作副本列表移除指定路径。
+pub fn remove_saved_wc_path(values: &[String], path: &str) -> Vec<String> {
+    let mut target = path.trim().to_owned();
+    while target.len() > 1 && target.ends_with('/') {
+        target.pop();
+    }
+    normalize_recent_wc_paths(values, 0)
+        .into_iter()
+        .filter(|item| item != &target)
+        .collect()
+}
+
 /// 配置错误（仅 I/O）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(pub String);
@@ -89,6 +118,7 @@ pub struct Settings {
     pub theme: String,
     pub recent_repo_urls: Vec<String>,
     pub recent_wc_paths: Vec<String>,
+    pub saved_wc_paths: Vec<String>,
     pub migrated: bool,
 }
 
@@ -103,6 +133,7 @@ impl Default for Settings {
             theme: THEME_DEFAULT.to_owned(),
             recent_repo_urls: Vec::new(),
             recent_wc_paths: Vec::new(),
+            saved_wc_paths: Vec::new(),
             migrated: false,
         }
     }
@@ -133,6 +164,7 @@ impl Settings {
         self.theme = normalize_theme_setting(&self.theme);
         self.recent_repo_urls = normalize_recent_urls(&self.recent_repo_urls, RECENT_URL_LIMIT);
         self.recent_wc_paths = normalize_recent_wc_paths(&self.recent_wc_paths, RECENT_WC_LIMIT);
+        self.saved_wc_paths = normalize_recent_wc_paths(&self.saved_wc_paths, SAVED_WC_LIMIT);
     }
 }
 
@@ -197,6 +229,12 @@ fn read_settings_lenient(path: &Path) -> Option<Settings> {
     }
     if let Some(items) = value.get("recent_wc_paths").and_then(|v| v.as_array()) {
         settings.recent_wc_paths = items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+    }
+    if let Some(items) = value.get("saved_wc_paths").and_then(|v| v.as_array()) {
+        settings.saved_wc_paths = items
             .iter()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
@@ -396,6 +434,25 @@ impl ConfigStore {
         self.settings.recent_wc_paths.clear();
         self.save()
     }
+
+    /// 设置已保存的多工作副本列表并落盘。
+    pub fn set_saved_wc_paths(&mut self, paths: &[String]) -> Result<(), ConfigError> {
+        self.settings.saved_wc_paths = normalize_recent_wc_paths(paths, SAVED_WC_LIMIT);
+        self.save()
+    }
+
+    /// 向已保存的多工作副本列表追加一条路径并落盘。
+    pub fn add_saved_wc_path(&mut self, path: &str) -> Result<(), ConfigError> {
+        self.settings.saved_wc_paths =
+            add_saved_wc_path(&self.settings.saved_wc_paths, path, SAVED_WC_LIMIT);
+        self.save()
+    }
+
+    /// 从已保存的多工作副本列表移除一条路径并落盘。
+    pub fn remove_saved_wc_path(&mut self, path: &str) -> Result<(), ConfigError> {
+        self.settings.saved_wc_paths = remove_saved_wc_path(&self.settings.saved_wc_paths, path);
+        self.save()
+    }
 }
 
 /// 常用路径一览（供界面显示）。
@@ -445,6 +502,7 @@ mod tests {
         assert_eq!(settings.theme, "晴昼");
         assert!(settings.recent_repo_urls.is_empty());
         assert!(settings.recent_wc_paths.is_empty());
+        assert!(settings.saved_wc_paths.is_empty());
         assert!(!settings.migrated);
     }
 
@@ -515,6 +573,7 @@ mod tests {
             theme: "   ".into(),
             recent_repo_urls: (0..15).map(|i| format!("https://x/{i}/")).collect(),
             recent_wc_paths: (0..15).map(|i| format!("/tmp/wc{i}/")).collect(),
+            saved_wc_paths: vec![" /tmp/p1/ ".into(), "/tmp/p1".into(), "/tmp/p2".into()],
             migrated: true,
         };
         settings.normalize();
@@ -527,6 +586,7 @@ mod tests {
         assert_eq!(settings.recent_repo_urls[0], "https://x/0");
         assert_eq!(settings.recent_wc_paths.len(), 10);
         assert_eq!(settings.recent_wc_paths[0], "/tmp/wc0");
+        assert_eq!(settings.saved_wc_paths, vec!["/tmp/p1", "/tmp/p2"]);
     }
 
     #[test]
@@ -658,6 +718,28 @@ mod tests {
         assert_eq!(store.settings().recent_repo_urls.len(), 10);
         store.clear_recent_urls().unwrap();
         assert!(store.settings().recent_repo_urls.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_wc_paths_add_dedup_and_remove() {
+        let dir = temp_dir("saved-wc");
+        let legacy = dir.join("legacy.json");
+        let mut store = ConfigStore::load_from(&dir, &legacy).unwrap();
+        store.add_saved_wc_path("/tmp/proj-a/").unwrap();
+        store.add_saved_wc_path("/tmp/proj-b").unwrap();
+        store.add_saved_wc_path("/tmp/proj-a").unwrap();
+        assert_eq!(
+            store.settings().saved_wc_paths,
+            vec!["/tmp/proj-a", "/tmp/proj-b"]
+        );
+        let loaded = ConfigStore::load_from(&dir, &legacy).unwrap();
+        assert_eq!(
+            loaded.settings().saved_wc_paths,
+            vec!["/tmp/proj-a", "/tmp/proj-b"]
+        );
+        store.remove_saved_wc_path("/tmp/proj-a/").unwrap();
+        assert_eq!(store.settings().saved_wc_paths, vec!["/tmp/proj-b"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

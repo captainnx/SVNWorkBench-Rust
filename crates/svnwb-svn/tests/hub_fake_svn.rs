@@ -19,11 +19,12 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
-fn hub_for(_tmp: &Path, script: &Path) -> Hub {
+fn hub_for(tmp: &Path, script: &Path) -> Hub {
     Hub::new(HubOptions {
         trust_server_cert: false,
         svn_bin: script.display().to_string(),
     })
+    .with_auth_dir(tmp.join("auth-cache"))
 }
 
 fn recv_until_done(
@@ -151,10 +152,10 @@ fn auth_remember_uses_plaintext_config_option_and_can_be_cancelled() {
     assert!(args.contains("servers:global:store-plaintext-passwords=yes"));
     assert!(!args.contains("--no-auth-cache"));
 
-    // 拒绝认证弹窗（取消）→ 任务取消，不会无限重试。
+    // 拒绝认证弹窗（对未缓存凭据的仓库取消）→ 任务取消，不会无限重试。
     let run_id = hub
         .start(SvnOp::Info {
-            target: "https://example.com/svn/repo".into(),
+            target: "https://other.example.com/svn/repo".into(),
         })
         .unwrap();
     let mut cancelled_asks = 0;
@@ -371,4 +372,120 @@ fn tasks_emit_log_events_without_creating_log_files() {
         .collect();
     entries.sort();
     assert_eq!(entries, vec!["svn-ok".to_owned()]);
+}
+
+#[test]
+fn remember_password_persists_and_auto_reuses_without_prompting_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let auth_dir = tmp.path().join("auth/svn.simple");
+    let script = write_script(
+        tmp.path(),
+        "svn-remember",
+        &format!(
+            r#"if [ "$1" = "help" ]; then exit 0; fi
+case " $* " in
+  *" --username alice "*" --password secret "*)
+    cat <<'XML'
+{INFO_XML}
+XML
+    exit 0
+    ;;
+  *)
+    printf 'Authentication realm: <https://example.com:443> Repo\nsvn: E170001: Authentication error\n' >&2
+    exit 1
+    ;;
+esac"#
+        ),
+    );
+
+    // 第一次运行：勾选记住密码（即使 svn 自身不写明文缓存，Runner 也必须写入 auth_dir）
+    let mut hub1 = hub_for(tmp.path(), &script).with_auth_dir(auth_dir.clone());
+    hub1.start(SvnOp::Info {
+        target: "https://example.com/svn/repo".into(),
+    })
+    .unwrap();
+    let mut asked_first = 0usize;
+    let (res1, _) = recv_until_done(&mut hub1, Duration::from_secs(5), |hub, event| {
+        if matches!(event, Event::AskAuth { .. }) {
+            asked_first += 1;
+            hub.respond(Reply::Auth {
+                username: "alice".into(),
+                password: "secret".into(),
+                remember: true,
+            });
+        }
+    });
+    assert!(res1.is_ok(), "first run failed: {res1:?}");
+    assert_eq!(asked_first, 1);
+
+    // 第二次运行（新 Hub，模拟重启应用）：自动复用缓存凭据，不再弹 AskAuth
+    let mut hub2 = hub_for(tmp.path(), &script).with_auth_dir(auth_dir.clone());
+    hub2.start(SvnOp::Info {
+        target: "https://example.com/svn/repo".into(),
+    })
+    .unwrap();
+    let mut asked_second = 0usize;
+    let (res2, log2) = recv_until_done(&mut hub2, Duration::from_secs(5), |hub, event| {
+        if matches!(event, Event::AskAuth { .. }) {
+            asked_second += 1;
+            hub.respond(Reply::Cancel);
+        }
+    });
+    assert!(res2.is_ok(), "second run failed: {res2:?}\n{log2}");
+    assert_eq!(asked_second, 0, "cached credential should avoid AskAuth");
+    assert!(!log2.contains("secret"), "password leaked in log:\n{log2}");
+
+    // 密码失效后：自动回退弹出 AskAuth，新密码验证通过后覆盖旧缓存
+    let script_new = write_script(
+        tmp.path(),
+        "svn-remember-new",
+        &format!(
+            r#"if [ "$1" = "help" ]; then exit 0; fi
+case " $* " in
+  *" --username alice "*" --password newpass "*)
+    cat <<'XML'
+{INFO_XML}
+XML
+    exit 0
+    ;;
+  *)
+    printf 'Authentication realm: <https://example.com:443> Repo\nsvn: E170001: Authentication error\n' >&2
+    exit 1
+    ;;
+esac"#
+        ),
+    );
+    let mut hub3 = hub_for(tmp.path(), &script_new).with_auth_dir(auth_dir.clone());
+    hub3.start(SvnOp::Info {
+        target: "https://example.com/svn/repo".into(),
+    })
+    .unwrap();
+    let mut asked_third = 0usize;
+    let (res3, _) = recv_until_done(&mut hub3, Duration::from_secs(5), |hub, event| {
+        if matches!(event, Event::AskAuth { .. }) {
+            asked_third += 1;
+            hub.respond(Reply::Auth {
+                username: "alice".into(),
+                password: "newpass".into(),
+                remember: true,
+            });
+        }
+    });
+    assert!(res3.is_ok(), "third run failed: {res3:?}");
+    assert_eq!(asked_third, 1);
+
+    let mut hub4 = hub_for(tmp.path(), &script_new).with_auth_dir(auth_dir);
+    hub4.start(SvnOp::Info {
+        target: "https://example.com/svn/repo".into(),
+    })
+    .unwrap();
+    let mut asked_fourth = 0usize;
+    let (res4, _) = recv_until_done(&mut hub4, Duration::from_secs(5), |hub, event| {
+        if matches!(event, Event::AskAuth { .. }) {
+            asked_fourth += 1;
+            hub.respond(Reply::Cancel);
+        }
+    });
+    assert!(res4.is_ok(), "fourth run failed: {res4:?}");
+    assert_eq!(asked_fourth, 0, "updated credential should be reused");
 }
